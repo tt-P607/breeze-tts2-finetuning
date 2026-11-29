@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-
 from dataclasses import dataclass
 
 import torch
@@ -1349,21 +1348,26 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
 
         return hidden_states, layer_hidden_states
 
-    def convert_input_ids_to_embeds(
+    def _collect_text_segments(
         self,
         input_ids: torch.Tensor | None = None,
         text_ids_mask: torch.Tensor | None = None,
         text_ids_len: torch.Tensor | None = None,
-        attention_mask: torch.Tensor | None = None,
     ):
-        assert self.text_encoder is not None, (
-            "text_encoder is None, cannot convert input_ids to embeds"
-        )
+        """Parse flattened text tokens into the segments expected by the encoder.
+
+        The training cache uses this same parser as the uncached path.  Keeping
+        the shape and ordering rules in one place is important: cached hidden
+        states must be assigned to exactly the same boolean-mask positions as
+        freshly encoded states.
+        """
+
+        assert input_ids is not None, "input_ids is None, cannot parse text segments"
         assert text_ids_mask is not None, (
-            "text_ids_mask is None, cannot convert input_ids to embeds"
+            "text_ids_mask is None, cannot parse text segments"
         )
         assert text_ids_len is not None, (
-            "text_ids_len is None, cannot convert input_ids to embeds"
+            "text_ids_len is None, cannot parse text segments"
         )
 
         # Ensure text_ids_len matches mask-derived count (helps catch bad batching)
@@ -1375,9 +1379,8 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
         text_ids_len_list = [int(x) for x in text_ids_len.reshape(-1).tolist()]
         text_ids_len_idx = 0
 
-        # == Phase 1: Parse all samples and collect segments ==
-        # Keep row-major order so the projected embeddings line up with
-        # boolean assignment into inputs_embeds[text_ids_mask].
+        # Keep row-major order so projected embeddings line up with boolean
+        # assignment into inputs_embeds[text_ids_mask].
         all_segment_lengths = []
         all_seg_token_ids = []
         for batch_idx in range(input_ids.shape[0]):
@@ -1386,7 +1389,7 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
             if sample_text_tokens == 0:
                 continue
 
-            text_ids = input_ids[batch_idx][mask_row]  # (total_text_len,)
+            text_ids = input_ids[batch_idx][mask_row]
             segment_lengths = []
             running = 0
             while running < sample_text_tokens:
@@ -1405,7 +1408,7 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
                     f"text_ids_len segments sum {running} does not match text_ids_mask sum {sample_text_tokens} for batch index {batch_idx}"
                 )
 
-            seg_token_ids = text_ids.split(segment_lengths, dim=0)  # list of 1D tensors
+            seg_token_ids = text_ids.split(segment_lengths, dim=0)
             all_segment_lengths.extend(segment_lengths)
             all_seg_token_ids.extend(seg_token_ids)
 
@@ -1414,25 +1417,113 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
                 f"Unused text_ids_len entries detected: consumed {text_ids_len_idx} of {len(text_ids_len_list)}"
             )
 
+        return all_segment_lengths, all_seg_token_ids
+
+    def _encode_text_segments(self, all_segment_lengths, all_seg_token_ids):
+        """Encode already-parsed segments without reparsing the input batch."""
+
+        if not all_seg_token_ids:
+            return tuple(all_segment_lengths), tuple(), None
+
+        feature_layer_idx = self.text_encoder_feature_layer_idx
+        if isinstance(feature_layer_idx, int):
+            feature_layer_idx = (feature_layer_idx,)
+        elif isinstance(feature_layer_idx, list):
+            feature_layer_idx = tuple(feature_layer_idx)
+        needs_layer_hidden_states = (
+            self.text_encoder_layer_projs is not None or feature_layer_idx != (-1,)
+        )
+        seg_hidden_states, seg_layer_hidden_states = (
+            self._batched_text_encoder_forward(
+                all_seg_token_ids,
+                output_hidden_states=needs_layer_hidden_states,
+            )
+        )
+        return (
+            tuple(all_segment_lengths),
+            tuple(seg_hidden_states),
+            None
+            if seg_layer_hidden_states is None
+            else tuple(tuple(layers) for layers in seg_layer_hidden_states),
+        )
+
+    def encode_text_features(
+        self,
+        input_ids: torch.Tensor | None = None,
+        text_ids_mask: torch.Tensor | None = None,
+        text_ids_len: torch.Tensor | None = None,
+    ):
+        """Return frozen text-encoder features before trainable projections.
+
+        This is an opt-in helper for the training cache.  It deliberately
+        returns the same per-segment hidden-state shapes and layer selection as
+        ``convert_input_ids_to_embeds``; the projection remains in the normal
+        forward graph so its gradients and dtype are unchanged.
+        """
+
+        assert self.text_encoder is not None, (
+            "text_encoder is None, cannot encode text features"
+        )
+        all_segment_lengths, all_seg_token_ids = self._collect_text_segments(
+            input_ids, text_ids_mask, text_ids_len
+        )
+        return self._encode_text_segments(
+            all_segment_lengths, all_seg_token_ids
+        )
+
+    def convert_input_ids_to_embeds(
+        self,
+        input_ids: torch.Tensor | None = None,
+        text_ids_mask: torch.Tensor | None = None,
+        text_ids_len: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        text_encoder_features=None,
+    ):
+        assert self.text_encoder is not None, (
+            "text_encoder is None, cannot convert input_ids to embeds"
+        )
+        assert text_ids_mask is not None, (
+            "text_ids_mask is None, cannot convert input_ids to embeds"
+        )
+        assert text_ids_len is not None, (
+            "text_ids_len is None, cannot convert input_ids to embeds"
+        )
+
+        # == Phase 1: Parse all samples and collect segments ==
+        all_segment_lengths, all_seg_token_ids = self._collect_text_segments(
+            input_ids, text_ids_mask, text_ids_len
+        )
+
         # == Phase 2: Text encoder forward ==
         # Batched independent encoding: each text segment is its own row in
         # the padded text-encoder batch. This prevents cross-sample and
         # cross-segment attention contamination under the flattening collator.
         if all_seg_token_ids:
-            feature_layer_idx = self.text_encoder_feature_layer_idx
-            if isinstance(feature_layer_idx, int):
-                feature_layer_idx = (feature_layer_idx,)
-            elif isinstance(feature_layer_idx, list):
-                feature_layer_idx = tuple(feature_layer_idx)
-            needs_layer_hidden_states = (
-                self.text_encoder_layer_projs is not None or feature_layer_idx != (-1,)
-            )
-            seg_hidden_states, seg_layer_hidden_states = (
-                self._batched_text_encoder_forward(
-                    all_seg_token_ids,
-                    output_hidden_states=needs_layer_hidden_states,
+            if text_encoder_features is None:
+                _, seg_hidden_states, seg_layer_hidden_states = self._encode_text_segments(
+                    all_segment_lengths, all_seg_token_ids
                 )
-            )
+            else:
+                cached_lengths, seg_hidden_states, seg_layer_hidden_states = (
+                    text_encoder_features
+                )
+                if tuple(cached_lengths) != tuple(all_segment_lengths):
+                    raise ValueError(
+                        "cached text feature segment lengths do not match input"
+                    )
+                if len(seg_hidden_states) != len(all_segment_lengths):
+                    raise ValueError(
+                        "cached text feature count does not match input segments"
+                    )
+                seg_hidden_states = [
+                    hidden.to(device=input_ids.device)
+                    for hidden in seg_hidden_states
+                ]
+                if seg_layer_hidden_states is not None:
+                    seg_layer_hidden_states = [
+                        [hidden.to(device=input_ids.device) for hidden in layers]
+                        for layers in seg_layer_hidden_states
+                    ]
             seg_hidden_states = [hs.unsqueeze(0) for hs in seg_hidden_states]
             text_embeds, text_encoder_layer_hidden_states = self._project_segments(
                 all_segment_lengths,
@@ -1549,6 +1640,7 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
         text_ids_mask: torch.Tensor | None = None,
         text_ids_len: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
+        text_encoder_features=None,
     ) -> torch.Tensor | None:
         """
         Merges the input_ids and input_values to produce a single inputs_embeds tensor:
@@ -1572,6 +1664,7 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
                     text_ids_mask,
                     text_ids_len,
                     attention_mask=attention_mask,
+                    text_encoder_features=text_encoder_features,
                 )
             )
         else:
@@ -1725,6 +1818,7 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
         logits_to_keep: int | torch.Tensor = 0,
         text_ids_mask: torch.Tensor | None = None,
         text_ids_len: torch.Tensor | None = None,
+        text_encoder_features=None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BreezeOutputWithPast:
         r"""
@@ -1755,6 +1849,10 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
             Marks text-token positions consumed by the text encoder.
         text_ids_len (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
             Number of valid text tokens for each item in the batch.
+        text_encoder_features (`tuple`, *optional*):
+            Frozen per-segment text-encoder hidden states produced by
+            ``encode_text_features``. When omitted, the text encoder runs in
+            the historical forward path.
         """
         text_encoder_layer_hidden_states = None
         if input_ids is not None and input_ids.ndim == 2:
@@ -1765,6 +1863,7 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
                 text_ids_mask=text_ids_mask,
                 text_ids_len=text_ids_len,
                 attention_mask=attention_mask,
+                text_encoder_features=text_encoder_features,
             )
             inputs_embeds = merged_inputs["inputs_embeds"]
             labels = merged_inputs["labels"]

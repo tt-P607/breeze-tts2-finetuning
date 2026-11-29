@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from training.model_loading import load_training_model
 from training.real_data import sha256_file
 
 VARIANT = "backbone_depth_projection"
+TEXT_FEATURE_CACHE_MAX_ENTRIES = 256
 _STOP_REQUESTED = False
 
 
@@ -88,9 +91,135 @@ def example_index(micro_step: int, length: int, *, seed: int) -> int:
     return example_order(length, epoch=epoch, seed=seed)[offset]
 
 
-def move_example(path: Path, device: str) -> dict[str, torch.Tensor]:
+class FrozenTextFeatureCache:
+    """Bounded CPU LRU for deterministic hidden states before text projection.
+
+    The first lookup deliberately runs the existing text encoder on its normal
+    device and stores its exact output dtype on CPU.  Later forwards copy only
+    those frozen features back to the projection device, preserving the old
+    encoder math while avoiding repeated frozen-layer work.  Cache keys are
+    derived from the CPU cache artifact before any batch tensor is moved to the
+    accelerator.
+    """
+
+    _KEY_FIELDS = ("input_ids", "text_ids_mask", "text_ids_len")
+
+    def __init__(self, max_entries: int = TEXT_FEATURE_CACHE_MAX_ENTRIES) -> None:
+        if max_entries < 0:
+            raise ValueError("max_entries must be non-negative")
+        self.max_entries = max_entries
+        self._entries: OrderedDict[str, tuple] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "max_entries": self.max_entries,
+            "entries": len(self._entries),
+            "hits": self.hits,
+            "misses": self.misses,
+        }
+
+    @classmethod
+    def key_for_example(cls, example: dict[str, torch.Tensor]) -> str:
+        digest = hashlib.sha256()
+        for name in cls._KEY_FIELDS:
+            tensor = example[name].detach()
+            if tensor.device.type != "cpu":
+                tensor = tensor.cpu()
+            tensor = tensor.contiguous()
+            digest.update(name.encode("ascii"))
+            digest.update(str(tensor.dtype).encode("ascii"))
+            digest.update(repr(tuple(tensor.shape)).encode("ascii"))
+            # A byte view works for bf16 too and avoids a dtype-changing copy.
+            digest.update(tensor.view(torch.uint8).numpy().tobytes())
+        return digest.hexdigest()
+
+    @staticmethod
+    def _safe_for_model(model: torch.nn.Module) -> bool:
+        text_encoder = getattr(model, "text_encoder", None)
+        if text_encoder is None or getattr(model, "text_encoder_trainable", True):
+            return False
+        if text_encoder.training:
+            return False
+        return not any(parameter.requires_grad for parameter in text_encoder.parameters())
+
+    @staticmethod
+    def _detach_to_cpu(features: tuple) -> tuple:
+        lengths, hidden_states, layer_hidden_states = features
+        hidden_states = tuple(
+            hidden.detach().to(device="cpu").contiguous()
+            for hidden in hidden_states
+        )
+        if layer_hidden_states is not None:
+            layer_hidden_states = tuple(
+                tuple(
+                    hidden.detach().to(device="cpu").contiguous()
+                    for hidden in layers
+                )
+                for layers in layer_hidden_states
+            )
+        return tuple(lengths), hidden_states, layer_hidden_states
+
+    def get_or_compute(
+        self,
+        *,
+        key: str,
+        model: torch.nn.Module,
+        input_ids: torch.Tensor,
+        text_ids_mask: torch.Tensor,
+        text_ids_len: torch.Tensor,
+    ) -> tuple | None:
+        if self.max_entries == 0 or not self._safe_for_model(model):
+            return None
+        cached = self._entries.get(key)
+        if cached is not None:
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return cached
+
+        self.misses += 1
+        with torch.no_grad():
+            features = model.encode_text_features(
+                input_ids=input_ids,
+                text_ids_mask=text_ids_mask,
+                text_ids_len=text_ids_len,
+            )
+        cached = self._detach_to_cpu(features)
+        self._entries[key] = cached
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+        return cached
+
+
+def move_example(
+    path: Path,
+    device: str,
+    *,
+    text_feature_cache: FrozenTextFeatureCache | None = None,
+    model: torch.nn.Module | None = None,
+) -> dict[str, torch.Tensor | tuple]:
     value = torch.load(path, map_location="cpu", weights_only=True)
-    return {name: tensor.to(device) for name, tensor in value.items()}
+    cache_key = None
+    if (
+        text_feature_cache is not None
+        and model is not None
+        and all(name in value for name in text_feature_cache._KEY_FIELDS)
+    ):
+        cache_key = text_feature_cache.key_for_example(value)
+    moved = {name: tensor.to(device) for name, tensor in value.items()}
+    if cache_key is not None and model is not None:
+        features = text_feature_cache.get_or_compute(
+            key=cache_key,
+            model=model,
+            input_ids=moved["input_ids"],
+            text_ids_mask=moved["text_ids_mask"],
+            text_ids_len=moved["text_ids_len"],
+        )
+        if features is not None:
+            moved["text_encoder_features"] = features
+    return moved
 
 
 def lr_multiplier(step: int, *, warmup_steps: int, max_steps: int) -> float:
@@ -106,6 +235,7 @@ def validate(
     *,
     device: str,
     limit: int,
+    text_feature_cache: FrozenTextFeatureCache | None = None,
 ) -> dict[str, float]:
     if limit <= 0 or limit > len(paths):
         raise ValueError("validation limit must fit the cached validation split")
@@ -114,7 +244,16 @@ def validate(
     with torch.no_grad():
         for path in paths[:limit]:
             losses = loss_receipt(
-                model(**move_example(path, device), use_cache=False, return_dict=True)
+                model(
+                    **move_example(
+                        path,
+                        device,
+                        text_feature_cache=text_feature_cache,
+                        model=model,
+                    ),
+                    use_cache=False,
+                    return_dict=True,
+                )
             )
             for name, value in losses.items():
                 sums[name] += value
@@ -263,7 +402,12 @@ def main() -> int:
     torch.cuda.set_device(args.device)
     torch.cuda.reset_peak_memory_stats(args.device)
 
-    model = load_training_model(args.model_root, device=args.device)
+    model = load_training_model(
+        args.model_root,
+        device=args.device,
+        offload_unused_training_modules=True,
+    )
+    text_feature_cache = FrozenTextFeatureCache()
     model.gradient_checkpointing_enable()
     families = inject_lora(
         model,
@@ -326,6 +470,7 @@ def main() -> int:
             validation_paths,
             device=args.device,
             limit=args.validation_examples,
+            text_feature_cache=text_feature_cache,
         )
 
     first_gradients = None
@@ -339,7 +484,14 @@ def main() -> int:
                 example_index(micro_step, len(train_paths), seed=args.seed)
             ]
             outputs = model(
-                **move_example(path, args.device), use_cache=False, return_dict=True
+                **move_example(
+                    path,
+                    args.device,
+                    text_feature_cache=text_feature_cache,
+                    model=model,
+                ),
+                use_cache=False,
+                return_dict=True,
             )
             losses = loss_receipt(outputs)
             for name, value in losses.items():
@@ -395,6 +547,7 @@ def main() -> int:
                 validation_paths,
                 device=args.device,
                 limit=args.validation_examples,
+                text_feature_cache=text_feature_cache,
             )
         history.append(row)
         if should_save or should_pause:
@@ -426,6 +579,7 @@ def main() -> int:
                     "python": sys.version,
                     "torch": torch.__version__,
                     "device": torch.cuda.get_device_name(args.device),
+                    "text_feature_cache": text_feature_cache.stats(),
                 },
             }
             checkpoint = save_checkpoint(
@@ -444,6 +598,7 @@ def main() -> int:
                         "status": status,
                         "step": global_step,
                         "checkpoint": str(checkpoint),
+                        "text_feature_cache": text_feature_cache.stats(),
                     }
                 ),
                 flush=True,
@@ -474,6 +629,7 @@ def main() -> int:
             "final_checkpoint_receipt_sha256": sha256_file(
                 final_checkpoint / "checkpoint-receipt.json"
             ),
+            "text_feature_cache": text_feature_cache.stats(),
             "interpretation_boundary": (
                 "This run establishes one bounded multi-example optimization and "
                 "held-out objective result. Loss is not a substitute for blind "
