@@ -138,6 +138,9 @@ def _encode_prompt_audio(audio_tokenizer: Any, audio_path: str) -> torch.Tensor:
 def _resolve_segment_audio_codes(
     audio_tokenizer: Any, segment: Segment
 ) -> torch.Tensor:
+    audio_codes = segment.get("audio_codes")
+    if audio_codes is not None:
+        return audio_codes
     audio_path = segment.get("audio_path")
     if not audio_path:
         raise ValueError("Audio segment must include audio_path")

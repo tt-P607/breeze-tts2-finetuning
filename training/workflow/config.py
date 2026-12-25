@@ -15,7 +15,9 @@ PREPARE_DEFAULTS: dict[str, Any] = {
     "seed": 42,
     "speaker": "S0",
     "device": "cuda:0",
+    "conditioning-mode": "plain",
 }
+PREPARE_OPTIONAL_PATHS = ("validation-reference-manifest",)
 TRAIN_DEFAULTS: dict[str, Any] = {
     "device": "cuda:0",
     "rank": 16,
@@ -44,7 +46,9 @@ SECTION_DEFAULTS = {
     "export": EXPORT_DEFAULTS,
 }
 ALLOWED_FIELDS = {
-    "prepare": frozenset((*PATH_FIELDS["prepare"], *PREPARE_DEFAULTS)),
+    "prepare": frozenset(
+        (*PATH_FIELDS["prepare"], *PREPARE_OPTIONAL_PATHS, *PREPARE_DEFAULTS)
+    ),
     "train": frozenset((*PATH_FIELDS["train"], *TRAIN_DEFAULTS)),
     "export": frozenset((*PATH_FIELDS["export"], *EXPORT_DEFAULTS)),
 }
@@ -95,6 +99,16 @@ def _normalize_section(
         for key in ("device", "speaker"):
             if not isinstance(result[key], str) or not result[key]:
                 raise ConfigError(f"prepare.{key} must be a non-empty string")
+        if result["conditioning-mode"] not in ("plain", "instruction", "hybrid"):
+            raise ConfigError(
+                "prepare.conditioning-mode must be one of: plain, instruction, hybrid"
+            )
+        for field in PREPARE_OPTIONAL_PATHS:
+            if field in raw and raw[field] is not None:
+                value = raw[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise ConfigError(f"'prepare.{field}' must be a non-empty path")
+                result[field] = resolve_path(value, workspace)
     elif section_name == "train":
         if "max-steps" in raw and "stop-after-step" not in raw:
             result.pop("stop-after-step", None)

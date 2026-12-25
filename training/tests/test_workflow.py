@@ -516,6 +516,27 @@ class UnifiedTrainTests(unittest.TestCase):
         with self.assertRaisesRegex(PlanError, "refusing to overwrite"):
             build_plan(config, stage="export", resume=None, paths=self.runtime)
 
+    def test_prepare_conditioning_mode_and_validation_reference_flags(self) -> None:
+        ref_manifest = self.batch / "reference.jsonl"
+        ref_manifest.write_text('{"audio":"ref.wav","text":"r"}\n', encoding="utf-8")
+        config_path = write_config(self.workspace, self.batch)
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        raw["prepare"]["conditioning-mode"] = "hybrid"
+        raw["prepare"]["validation-reference-manifest"] = str(
+            ref_manifest.relative_to(self.workspace)
+        )
+        config_path.write_text(json.dumps(raw), encoding="utf-8")
+
+        config = load_config(config_path, self.workspace)
+        self.assertEqual(config["prepare"]["conditioning-mode"], "hybrid")
+        self.assertEqual(config["prepare"]["validation-reference-manifest"], ref_manifest)
+        plan = build_plan(config, stage="prepare", resume=None, paths=self.runtime)
+        argv = plan.commands[0].argv
+        self.assertEqual(argv[argv.index("--conditioning-mode") + 1], "hybrid")
+        self.assertEqual(
+            argv[argv.index("--validation-reference-manifest") + 1], str(ref_manifest)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

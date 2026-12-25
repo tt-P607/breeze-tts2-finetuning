@@ -407,7 +407,12 @@ def main() -> int:
         device=args.device,
         offload_unused_training_modules=True,
     )
-    text_feature_cache = FrozenTextFeatureCache()
+    text_feature_cache = FrozenTextFeatureCache(
+        max_entries=max(
+            TEXT_FEATURE_CACHE_MAX_ENTRIES,
+            len(train_paths) + len(validation_paths),
+        )
+    )
     model.gradient_checkpointing_enable()
     families = inject_lora(
         model,

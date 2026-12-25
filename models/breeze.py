@@ -1722,6 +1722,16 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
 
             # if the labels are provided, we need to expand the labels to (batch_size, seq_length, num_codebooks)
             if labels is not None:
+                ignored_audio_mask = audio_token_mask & (labels == -100)
+                explicit_eos_mask = audio_eos_token_mask & (
+                    labels == self.config.audio_eos_token_id
+                )
+                supervised_eos_mask = (
+                    explicit_eos_mask
+                    if explicit_eos_mask.any()
+                    else audio_eos_token_mask
+                )
+
                 labels_expanded = labels.unsqueeze(-1).repeat(
                     1, 1, self.config.num_codebooks
                 )
@@ -1730,8 +1740,9 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
                     -1, batched_audio_token_ids.shape[-1]
                 )
                 labels_expanded[audio_token_mask] = batched_audio_token_ids_flat
+                labels_expanded[ignored_audio_mask] = -100
                 labels_expanded[audio_eos_token_mask] = -100
-                eos_positions = audio_eos_token_mask.nonzero(as_tuple=True)
+                eos_positions = supervised_eos_mask.nonzero(as_tuple=True)
                 labels_expanded[eos_positions[0], eos_positions[1], 0] = (
                     self.backbone_eos_token_id
                 )
