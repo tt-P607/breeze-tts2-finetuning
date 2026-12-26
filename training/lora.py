@@ -28,6 +28,7 @@ PROJECTION_TARGETS = {
 VARIANTS = (
     "backbone_only",
     "backbone_depth",
+    "backbone_depth_no_te",
     "backbone_depth_projection",
 )
 
@@ -115,12 +116,14 @@ def target_family(module_name: str, variant: str) -> str | None:
     ):
         return "backbone"
     if (
-        variant in ("backbone_depth", "backbone_depth_projection")
+        variant in ("backbone_depth", "backbone_depth_no_te", "backbone_depth_projection")
         and module_name.startswith("depth_decoder.model.layers.")
         and module_name.endswith(TRANSFORMER_LINEAR_SUFFIXES)
     ):
         return "depth_decoder"
     if variant == "backbone_depth_projection":
+        return PROJECTION_TARGETS.get(module_name)
+    if variant == "backbone_depth_no_te" and module_name != "text_encoder_proj":
         return PROJECTION_TARGETS.get(module_name)
     return None
 

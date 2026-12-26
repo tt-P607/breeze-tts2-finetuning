@@ -6,9 +6,9 @@ import torch
 from models.breeze import BreezeForConditionalGeneration
 from training.real_data import (
     ManifestRow,
-    _planned_views,
-    select_reference_rows,
+    read_manifest,
     select_rows,
+    template_name_for_row,
 )
 from training.real_lora import example_index, lr_multiplier
 from training.supervised_example import (
@@ -230,27 +230,37 @@ def test_build_supervised_example_ref_edit_template(tmp_path) -> None:
     assert summary["supervised_audio_eos_positions"] == 1
 
 
-def test_select_reference_rows_prefers_clean_cross_emotion(tmp_path) -> None:
-    rows = [
-        ManifestRow(1, tmp_path / "a.wav", "t1", "ins1", "悲伤告别", "轻微房声", 5.0),
-        ManifestRow(2, tmp_path / "b.wav", "t2", "ins2", "悲伤告别", "轻微房声", 5.0),
-        ManifestRow(3, tmp_path / "c.wav", "t3", "ins3", "平静日常", "明显混响", 5.0),
-        ManifestRow(4, tmp_path / "d.wav", "t4", "ins4", "平静日常", "纯干声", 5.0),
-        ManifestRow(5, tmp_path / "e.wav", "t5", "ins5", "严肃认真", "轻微房声", 5.5),
-    ]
-    picked = select_reference_rows(rows[0], rows, count=2, seed=42)
-    picked_names = {r.audio.name for r in picked}
-    assert "a.wav" not in picked_names
-    assert "c.wav" not in picked_names
-    assert picked_names == {"d.wav", "e.wav"}
-
-    views = _planned_views(
-        split="train",
-        rows=rows,
-        conditioning_mode="hybrid",
-        seed=42,
-        validation_reference=None,
+def test_read_manifest_supports_optional_instruction_and_reference(tmp_path) -> None:
+    a = tmp_path / "a.wav"
+    ref = tmp_path / "ref.wav"
+    a.write_bytes(b"RIFF")
+    ref.write_bytes(b"RIFF")
+    manifest = tmp_path / "train.jsonl"
+    manifest.write_text(
+        "\n".join(
+            [
+                '{"audio":"a.wav","text":"纯台词"}',
+                '{"audio":"a.wav","text":"带指令","instruction":"轻快俏皮"}',
+                '{"audio":"a.wav","text":"参考克隆","ref_audio":"ref.wav","ref_text":"参考台词"}',
+                '{"audio":"a.wav","text":"参考改语气","instruction":"声音放轻","ref_audio":"ref.wav","ref_text":"参考台词"}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
     )
-    assert len(views) == len(rows) * 4
-    templates = {v[1] for v in views}
-    assert templates == {"ref_edit_tata", "tts_instruction", "ref_clone_tata", "tts_plain"}
+    rows = read_manifest(manifest)
+    assert [template_name_for_row(r) for r in rows] == [
+        "tts_plain",
+        "tts_instruction",
+        "ref_clone_tata",
+        "ref_edit_tata",
+    ]
+    assert rows[0].instruction == ""
+    assert rows[0].ref_audio is None
+    assert rows[3].ref_audio == ref
+    assert rows[3].ref_text == "参考台词"
+
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text('{"audio":"a.wav","text":"缺少参考文本","ref_audio":"ref.wav"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="ref_audio and ref_text"):
+        read_manifest(bad)

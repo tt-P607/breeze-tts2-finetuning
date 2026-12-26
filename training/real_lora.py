@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from training.lora import (
+    VARIANTS,
     adapter_hashes,
     inject_lora,
     load_adapter,
@@ -45,6 +46,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--resume-checkpoint", type=Path)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--variant", choices=VARIANTS, default=VARIANT)
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--alpha", type=float, default=16.0)
     parser.add_argument("--max-steps", type=int, default=1000)
@@ -337,7 +339,7 @@ def run_configuration(
     args: argparse.Namespace, cache_receipt: dict[str, Any]
 ) -> dict[str, Any]:
     return {
-        "variant": VARIANT,
+        "variant": args.variant,
         "rank": args.rank,
         "alpha": args.alpha,
         "max_steps": args.max_steps,
@@ -416,7 +418,7 @@ def main() -> int:
     model.gradient_checkpointing_enable()
     families = inject_lora(
         model,
-        variant=VARIANT,
+        variant=args.variant,
         rank=args.rank,
         alpha=args.alpha,
         seed=args.seed,

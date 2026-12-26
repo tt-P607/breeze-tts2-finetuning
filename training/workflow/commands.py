@@ -231,11 +231,6 @@ def build_plan(
         assert prepare is not None and prepare_root is not None
         _require_file(prepare["train-manifest"], "training manifest")
         _require_file(prepare["validation-manifest"], "validation manifest")
-        if prepare.get("validation-reference-manifest") is not None:
-            _require_file(
-                prepare["validation-reference-manifest"],
-                "validation reference manifest",
-            )
         partial_cache = prepare_root.with_name(prepare_root.name + ".partial")
         if prepare_root.exists() or partial_cache.exists():
             message = f"refusing to overwrite an existing cache or partial cache: {prepare_root}"
@@ -316,15 +311,6 @@ def build_plan(
             "--device",
             prepare["device"],
         ]
-        if prepare.get("conditioning-mode", "plain") != "plain":
-            args.extend(("--conditioning-mode", str(prepare["conditioning-mode"])))
-        if prepare.get("validation-reference-manifest") is not None:
-            args.extend(
-                (
-                    "--validation-reference-manifest",
-                    str(prepare["validation-reference-manifest"]),
-                )
-            )
         commands.append(
             _command("prepare", paths.python, paths.training_repo, args, uses_gpu=True)
         )
@@ -365,6 +351,8 @@ def build_plan(
             "--max-gradient-norm",
             str(train["max-gradient-norm"]),
         ]
+        if "variant" in train:
+            args.extend(("--variant", str(train["variant"])))
         if "stop-after-step" in train:
             args.extend(("--stop-after-step", str(train["stop-after-step"])))
         if resume is not None:

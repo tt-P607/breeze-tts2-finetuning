@@ -7,12 +7,14 @@ import torch
 from torch import nn
 
 from training.lora import (
+    VARIANTS,
     LoRALinear,
     inject_lora,
     load_adapter,
     merge_lora,
     save_adapter,
 )
+from training.workflow.config import TRAIN_VARIANTS
 
 
 class Block(nn.Module):
@@ -75,6 +77,26 @@ def test_projection_variant_includes_all_requested_families() -> None:
         "output_projection",
         "text_projection",
     }
+
+
+def test_no_te_variant_freezes_text_projection() -> None:
+    assert TRAIN_VARIANTS == VARIANTS
+    model = ToyModel()
+    families = inject_lora(
+        model,
+        variant="backbone_depth_no_te",
+        rank=2,
+        alpha=4,
+        seed=7,
+    )
+    assert set(families.values()) == {
+        "backbone",
+        "depth_decoder",
+        "depth_projection",
+        "output_projection",
+    }
+    assert isinstance(model.text_encoder_proj, nn.Linear)
+    assert not model.text_encoder_proj.weight.requires_grad
 
 
 def test_save_adapter_writes_rank_and_alpha_metadata(tmp_path) -> None:
