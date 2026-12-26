@@ -1183,7 +1183,9 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
         super().save_pretrained(*args, **kwargs)
 
     def gradient_checkpointing_enable(self, *args, **kwargs):
-        gradient_checkpointing_kwargs = kwargs.pop("gradient_checkpointing_kwargs", {})
+        gradient_checkpointing_kwargs = dict(
+            kwargs.pop("gradient_checkpointing_kwargs", None) or {}
+        )
         sub_modules_to_disable_default = [
             # 'codec_model',
             # # 'backbone_model',
@@ -1192,14 +1194,16 @@ class BreezeForConditionalGeneration(BreezePreTrainedModel, BreezeGenerationMixi
             # 'depth_decoder'
         ]
 
-        if gradient_checkpointing_kwargs is None:
-            gradient_checkpointing_kwargs = {}
         sub_modules_to_disable = gradient_checkpointing_kwargs.pop(
             "sub_modules_to_disable", sub_modules_to_disable_default
         )
 
         # call super first to enable gradient checkpointing
-        ret = super().gradient_checkpointing_enable(*args, **kwargs)
+        ret = super().gradient_checkpointing_enable(
+            *args,
+            gradient_checkpointing_kwargs=gradient_checkpointing_kwargs or None,
+            **kwargs,
+        )
 
         # override sub-modules to disable gradient checkpointing
         sub_modules_to_disable = gradient_checkpointing_kwargs.get(

@@ -415,7 +415,9 @@ def main() -> int:
             len(train_paths) + len(validation_paths),
         )
     )
-    model.gradient_checkpointing_enable()
+    model.gradient_checkpointing_enable(
+        gradient_checkpointing_kwargs={"use_reentrant": False}
+    )
     families = inject_lora(
         model,
         variant=args.variant,
